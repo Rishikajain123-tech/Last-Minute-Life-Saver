@@ -1,0 +1,693 @@
+import os
+import json
+import datetime
+from pathlib import Path
+
+from fastapi import FastAPI, Request, HTTPException
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel
+
+from google.auth.transport.requests import Request as GoogleRequest
+from google.oauth2.credentials import Credentials
+from google_auth_oauthlib.flow import Flow
+from googleapiclient.discovery import build
+from google import genai
+from google.genai import types
+
+import uvicorn
+
+# ── Configuration ──────────────────────────────────────────────────────────────
+
+SCOPES = ["https://www.googleapis.com/auth/calendar"]
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+TOKEN_FILE = Path(__file__).parent / "token.json"
+CREDENTIALS_FILE = Path(__file__).parent / "credentials.json"
+
+app = FastAPI(title="The Last-Minute Life Saver")
+
+client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
+
+# Dynamic URL detection to support Localhost, Replit, and Cloud Run seamlessly
+def get_app_url(request: Request) -> str:
+    if os.environ.get("APP_URL"):
+        return os.environ.get("APP_URL").rstrip("/")
+    host = request.headers.get("host", "localhost:5000")
+    proto = request.headers.get("x-forwarded-proto", "https" if "replit" in host or "run.app" in host else "http")
+    return f"{proto}://{host}"
+
+# ── Google Calendar helpers ────────────────────────────────────────────────────
+
+def get_calendar_service():
+    creds = None
+    if TOKEN_FILE.exists():
+        creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+    if not creds or not creds.valid:
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(GoogleRequest())
+            TOKEN_FILE.write_text(creds.to_json())
+        else:
+            raise HTTPException(status_code=401, detail="NOT_AUTHENTICATED")
+    return build("calendar", "v3", credentials=creds)
+
+
+def quick_add_calendar_event(summary: str, days_from_now: int, time_str: str) -> dict:
+    """Block out a 2-hour focus slot in Google Calendar."""
+    try:
+        service = get_calendar_service()
+    except HTTPException:
+        return {"success": False, "error": "Google Calendar not authenticated."}
+
+    now = datetime.datetime.now()
+    target_date = now + datetime.timedelta(days=int(days_from_now))
+
+    try:
+        ts = str(time_str).strip().lower()
+        if ":" in ts:
+            base = ts.replace("am", "").replace("pm", "").strip()
+            hour, minute = int(base.split(":")[0]), int(base.split(":")[1])
+            if "pm" in ts and hour != 12:
+                hour += 12
+            elif "am" in ts and hour == 12:
+                hour = 0
+        elif "pm" in ts:
+            hour = int(ts.replace("pm", "").strip())
+            if hour != 12:
+                hour += 12
+            minute = 0
+        elif "am" in ts:
+            hour = int(ts.replace("am", "").strip())
+            if hour == 12:
+                hour = 0
+            minute = 0
+        else:
+            hour, minute = int(ts), 0
+    except Exception:
+        hour, minute = 10, 0
+
+    start_dt = target_date.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    end_dt = start_dt + datetime.timedelta(hours=2)
+
+    event_body = {
+        "summary": summary,
+        "description": "⚡ Added by The Last-Minute Life Saver",
+        "start": {"dateTime": start_dt.isoformat(), "timeZone": "Asia/Kolkata"},
+        "end": {"dateTime": end_dt.isoformat(), "timeZone": "Asia/Kolkata"},
+    }
+
+    try:
+        created = service.events().insert(calendarId="primary", body=event_body).execute()
+        return {
+            "success": True,
+            "event_id": created["id"],
+            "summary": summary,
+            "start": start_dt.strftime("%A, %b %d · %I:%M %p"),
+            "end": end_dt.strftime("%I:%M %p"),
+            "link": created.get("htmlLink", ""),
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
+# ── Gemini tool definition (new google-genai SDK) ──────────────────────────────
+
+CALENDAR_TOOL_DECLARATION = types.FunctionDeclaration(
+    name="quick_add_calendar_event",
+    description=(
+        "Add a task, deadline, or study session to Google Calendar as a 2-hour focus block. "
+        "Call this for EVERY distinct task the user mentions. "
+        "Choose a sensible time slot that doesn't overlap with others "
+        "(morning slots: 08:00-12:00, afternoon: 13:00-18:00, evening: 19:00-21:00)."
+    ),
+    parameters={
+        "type": "object",
+        "properties": {
+            "summary": {
+                "type": "string",
+                "description": "Short descriptive event title, e.g. 'Study VLSI Circuits', 'Pay Internet Bill'",
+            },
+            "days_from_now": {
+                "type": "integer",
+                "description": "Days from today: 0 = today, 1 = tomorrow, 2 = day after tomorrow, etc.",
+            },
+            "time_str": {
+                "type": "string",
+                "description": "Start time in 24h format like '09:00' or '14:00', or 12h like '9am', '2pm'.",
+            },
+        },
+        "required": ["summary", "days_from_now", "time_str"],
+    },
+)
+
+SYSTEM_PROMPT = (
+    "You are The Last-Minute Life Saver — an ultra-efficient AI scheduling assistant. "
+    "When a user dumps their chaotic to-do list at you, you must:\n"
+    "1. Acknowledge and prioritize the tasks by urgency and importance.\n"
+    "2. Immediately call quick_add_calendar_event for EACH task — do NOT ask for permission, just do it.\n"
+    "3. Assign smart, non-overlapping time slots. Spread tasks across the available days. "
+    "Prefer morning for focus work, afternoon for admin tasks.\n"
+    "4. After scheduling all events, return a clean markdown summary showing what you scheduled and why.\n"
+    "Be decisive, energetic, and reassuring. You're the friend who turns panic into a plan."
+)
+
+
+# ── Routes ─────────────────────────────────────────────────────────────────────
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return HTMLResponse(
+        content=HTML_CONTENT,
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
+
+
+@app.get("/auth/status")
+async def auth_status():
+    if TOKEN_FILE.exists():
+        try:
+            creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+            if creds and (creds.valid or (creds.expired and creds.refresh_token)):
+                return {"authenticated": True}
+        except Exception:
+            pass
+    return {"authenticated": False}
+
+
+@app.get("/auth/info")
+async def auth_info(request: Request):
+    """Return the redirect URI the user must add to Google Cloud Console."""
+    current_url = get_app_url(request)
+    return {"redirect_uri": f"{current_url}/auth/google/callback", "app_url": current_url}
+
+
+@app.get("/auth/google")
+async def auth_google(request: Request):
+    if not CREDENTIALS_FILE.exists():
+        raise HTTPException(
+            status_code=400,
+            detail="credentials.json not found. Please place it in the application directory.",
+        )
+    redirect_uri = f"{get_app_url(request)}/auth/google/callback"
+    flow = Flow.from_client_secrets_file(
+        str(CREDENTIALS_FILE),
+        scopes=SCOPES,
+        redirect_uri=redirect_uri,
+    )
+    auth_url, state = flow.authorization_url(
+        prompt="consent",
+        access_type="offline",
+    )
+    state_path = Path("/tmp") / f"oauth_{state}.json"
+    state_path.write_text(json.dumps({"code_verifier": getattr(flow, "code_verifier", None)}))
+    return RedirectResponse(auth_url)
+
+
+@app.get("/auth/google/callback")
+async def auth_callback(request: Request, code: str = "", state: str = "", error: str = ""):
+    if error:
+        raise HTTPException(status_code=400, detail=f"OAuth error: {error}")
+    if not code:
+        raise HTTPException(status_code=400, detail="Missing authorization code.")
+    if not CREDENTIALS_FILE.exists():
+        raise HTTPException(status_code=400, detail="credentials.json not found.")
+
+    redirect_uri = f"{get_app_url(request)}/auth/google/callback"
+    flow = Flow.from_client_secrets_file(
+        str(CREDENTIALS_FILE),
+        scopes=SCOPES,
+        redirect_uri=redirect_uri,
+        state=state,
+    )
+
+    code_verifier = None
+    state_path = Path("/tmp") / f"oauth_{state}.json"
+    if state_path.exists():
+        try:
+            saved = json.loads(state_path.read_text())
+            code_verifier = saved.get("code_verifier")
+        except Exception:
+            pass
+        state_path.unlink(missing_ok=True)
+
+    if code_verifier:
+        flow.code_verifier = code_verifier
+
+    flow.fetch_token(code=code)
+    creds = flow.credentials
+    TOKEN_FILE.write_text(creds.to_json())
+    return RedirectResponse("/?auth=success")
+
+
+@app.post("/auth/logout")
+async def logout():
+    if TOKEN_FILE.exists():
+        TOKEN_FILE.unlink()
+    return {"success": True}
+
+
+class ChatRequest(BaseModel):
+    message: str
+
+
+GEMINI_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.0-flash",
+    "gemini-1.5-flash",
+]
+
+
+@app.post("/chat")
+async def chat(req: ChatRequest):
+    if not client:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured.")
+
+    if not TOKEN_FILE.exists():
+        raise HTTPException(status_code=401, detail="NOT_AUTHENTICATED")
+    try:
+        creds = Credentials.from_authorized_user_file(str(TOKEN_FILE), SCOPES)
+        if not (creds.valid or (creds.expired and creds.refresh_token)):
+            raise HTTPException(status_code=401, detail="NOT_AUTHENTICATED")
+    except Exception:
+        raise HTTPException(status_code=401, detail="NOT_AUTHENTICATED")
+
+    tool = types.Tool(function_declarations=[CALENDAR_TOOL_DECLARATION])
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        tools=[tool],
+    )
+
+    last_error = None
+    for model_name in GEMINI_MODELS:
+        try:
+            # Re-initialize content structure cleanly for fallback
+            contents = [types.Content(role="user", parts=[types.Part(text=req.message)])]
+            events_added = []
+            ai_text = ""
+            
+            for _ in range(10):
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+
+                candidate = response.candidates[0]
+                contents.append(types.Content(role="model", parts=candidate.content.parts))
+
+                function_calls = [p for p in candidate.content.parts if p.function_call]
+                if not function_calls:
+                    for part in candidate.content.parts:
+                        if part.text:
+                            ai_text += part.text
+                    break
+
+                function_results = []
+                for part in function_calls:
+                    fc = part.function_call
+                    args = dict(fc.args)
+                    result = quick_add_calendar_event(
+                        summary=str(args.get("summary", "Task")),
+                        days_from_now=int(args.get("days_from_now", 0)),
+                        time_str=str(args.get("time_str", "10:00")),
+                    )
+                    events_added.append(result)
+                    function_results.append(
+                        types.Part(
+                            function_response=types.FunctionResponse(
+                                name=fc.name,
+                                response={"result": result},
+                            )
+                        )
+                    )
+                contents.append(types.Content(role="user", parts=function_results))
+
+            return JSONResponse({"reply": ai_text, "events": events_added})
+
+        except Exception as e:
+            err_str = str(e)
+            last_error = err_str
+            if "404" in err_str or "429" in err_str or "NOT_FOUND" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+                continue
+            raise HTTPException(status_code=500, detail=f"Gemini error: {err_str[:300]}")
+
+    if last_error and ("429" in last_error or "RESOURCE_EXHAUSTED" in last_error):
+        raise HTTPException(
+            status_code=429,
+            detail="Gemini API quota exhausted. Please check your API key at aistudio.google.com.",
+        )
+    raise HTTPException(status_code=500, detail=f"All Gemini models unavailable. Last error: {last_error[:200] if last_error else 'unknown'}")
+
+
+# ── Embedded HTML ──────────────────────────────────────────────────────────────
+
+HTML_CONTENT = """<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>The Last-Minute Life Saver ⚡</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          animation: {
+            'pulse-slow': 'pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite',
+            'slide-up': 'slideUp 0.35s ease-out forwards',
+          },
+          keyframes: {
+            slideUp: { '0%': { opacity: 0, transform: 'translateY(16px)' }, '100%': { opacity: 1, transform: 'translateY(0)' } },
+          }
+        }
+      }
+    }
+  </script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght=300;400;500;600;700&display=swap');
+    * { font-family: 'Inter', sans-serif; }
+    ::-webkit-scrollbar { width: 5px; }
+    ::-webkit-scrollbar-track { background: #0f172a; }
+    ::-webkit-scrollbar-thumb { background: #6d28d9; border-radius: 99px; }
+    .message-bubble { animation: slideUp 0.35s ease-out forwards; }
+    .typing-dot { animation: bounce 1.2s infinite; }
+    .typing-dot:nth-child(2) { animation-delay: 0.2s; }
+    .typing-dot:nth-child(3) { animation-delay: 0.4s; }
+    @keyframes bounce {
+      0%, 80%, 100% { transform: translateY(0); }
+      40% { transform: translateY(-6px); }
+    }
+    .gradient-text {
+      background: linear-gradient(135deg, #a78bfa 0%, #7c3aed 50%, #4f46e5 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+      background-clip: text;
+    }
+    .event-card {
+      background: linear-gradient(135deg, rgba(109,40,217,0.15) 0%, rgba(79,70,229,0.1) 100%);
+      border: 1px solid rgba(109,40,217,0.3);
+      animation: slideUp 0.35s ease-out forwards;
+    }
+    .hero-glow {
+      background: radial-gradient(ellipse at top, rgba(109,40,217,0.2) 0%, transparent 60%);
+    }
+    textarea:focus { outline: none; }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen flex flex-col">
+
+<div class="fixed inset-0 hero-glow pointer-events-none z-0"></div>
+
+<header class="relative z-10 border-b border-slate-800/60 bg-slate-950/80 backdrop-blur-xl sticky top-0">
+  <div class="max-w-4xl mx-auto px-4 py-3 flex items-center justify-between">
+    <div class="flex items-center gap-3">
+      <div class="w-8 h-8 rounded-lg bg-gradient-to-br from-violet-600 to-indigo-600 flex items-center justify-center text-sm font-bold shadow-lg shadow-violet-900/50">⚡</div>
+      <div>
+        <h1 class="text-sm font-bold gradient-text tracking-tight">The Last-Minute Life Saver</h1>
+        <p class="text-[10px] text-slate-500 leading-none">Gemini 1.5 Flash · Google Calendar</p>
+      </div>
+    </div>
+    <div id="auth-area"></div>
+  </div>
+</header>
+
+<div class="relative z-10 flex-1 flex flex-col max-w-4xl mx-auto w-full px-4 py-6">
+
+  <div id="welcome-card" class="mb-6 rounded-2xl border border-slate-800/60 bg-slate-900/50 p-6 backdrop-blur-sm">
+    <h2 class="text-2xl font-bold gradient-text mb-2">Turn chaos into a calendar. ⚡</h2>
+    <p class="text-slate-400 text-sm leading-relaxed mb-4">Dump your entire chaotic to-do list below. Gemini will prioritize everything and automatically block out focused time in your Google Calendar — no thinking required.</p>
+    <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <button onclick="useExample(0)" class="text-left rounded-xl border border-slate-700/60 bg-slate-800/40 p-3 hover:border-violet-600/50 hover:bg-violet-900/10 transition-all text-xs text-slate-300">
+        <span class="text-violet-400 font-semibold block mb-1">Exam week chaos</span>
+        "VLSI exam Friday, project tomorrow, internet bill today, dentist Thursday 2pm"
+      </button>
+      <button onclick="useExample(1)" class="text-left rounded-xl border border-slate-700/60 bg-slate-800/40 p-3 hover:border-violet-600/50 hover:bg-violet-900/10 transition-all text-xs text-slate-300">
+        <span class="text-violet-400 font-semibold block mb-1">Work sprint</span>
+        "Client call Monday 10am, finish dashboard Tuesday, code review Wednesday, deploy Friday"
+      </button>
+      <button onclick="useExample(2)" class="text-left rounded-xl border border-slate-700/60 bg-slate-800/40 p-3 hover:border-violet-600/50 hover:bg-violet-900/10 transition-all text-xs text-slate-300">
+        <span class="text-violet-400 font-semibold block mb-1">Life admin</span>
+        "Renew passport by Thursday, grocery run today evening, gym tomorrow 7am, call mom Sunday"
+      </button>
+    </div>
+  </div>
+
+  <div id="messages" class="flex flex-col gap-4 mb-4"></div>
+
+  <div class="mt-auto rounded-2xl border border-slate-700/60 bg-slate-900/70 backdrop-blur-sm p-3 shadow-xl shadow-slate-950/50">
+    <textarea
+      id="user-input"
+      placeholder="Type your chaotic schedule here... (e.g. 'exam on Friday, bill due today, project tomorrow')"
+      rows="3"
+      class="w-full bg-transparent text-sm text-slate-100 placeholder-slate-500 resize-none rounded-lg transition-all"
+      onkeydown="handleKey(event)"
+    ></textarea>
+    <div class="flex items-center justify-between mt-2">
+      <span class="text-[10px] text-slate-600">Press <kbd class="bg-slate-800 rounded px-1 py-0.5 text-slate-400">Ctrl+Enter</kbd> to send</span>
+      <button
+        id="send-btn"
+        onclick="sendMessage()"
+        class="flex items-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 px-4 py-2 text-sm font-semibold transition-all shadow-lg shadow-violet-900/30 active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+      >
+        <span>Schedule It</span><span>⚡</span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="fixed bottom-6 right-6 z-50 hidden">
+  <div class="rounded-xl bg-slate-800 border border-slate-700 px-4 py-3 text-sm shadow-2xl text-slate-100 max-w-xs"></div>
+</div>
+
+<script>
+const EXAMPLES = [
+  "I have a VLSI exam on Friday, need to pay the internet bill today, and submit my project tomorrow morning. Also need to call the professor on Wednesday.",
+  "Client call Monday 10am, finish dashboard by EOD Tuesday, code review Wednesday morning, and deploy to production on Friday afternoon.",
+  "Need to renew my passport this week (deadline Thursday), grocery run today evening, gym tomorrow at 7am, and call mom on Sunday afternoon.",
+];
+
+let isLoading = false;
+let authStatus = false;
+let redirectUri = '';
+
+async function checkAuth() {
+  try {
+    const [statusRes, infoRes] = await Promise.all([fetch('/auth/status'), fetch('/auth/info')]);
+    const statusData = await statusRes.json();
+    const infoData = await infoRes.json();
+    authStatus = statusData.authenticated;
+    redirectUri = infoData.redirect_uri || '';
+    renderAuthArea();
+  } catch {}
+}
+
+function renderAuthArea() {
+  const area = document.getElementById('auth-area');
+  if (authStatus) {
+    area.innerHTML = `<div class="flex items-center gap-2">
+      <span class="flex items-center gap-1.5 text-xs text-emerald-400 bg-emerald-400/10 rounded-full px-3 py-1 border border-emerald-400/20">
+        <span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse-slow inline-block"></span>Calendar Connected
+      </span>
+      <button onclick="logout()" class="text-xs text-slate-500 hover:text-slate-300 transition-colors px-2 py-1 rounded-lg hover:bg-slate-800">Disconnect</button>
+    </div>`;
+    const banner = document.getElementById('setup-banner');
+    if (banner) banner.remove();
+  } else {
+    area.innerHTML = `<button onclick="showSetupBanner()" class="flex items-center gap-2 rounded-xl border border-violet-600/40 bg-violet-600/10 hover:bg-violet-600/20 px-3 py-1.5 text-xs font-semibold text-violet-300 transition-all hover:border-violet-500">
+      <svg class="w-3.5 h-3.5" viewBox="0 0 24 24"><path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/><path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/><path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/><path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/></svg>
+      Connect Google Calendar
+    </button>`;
+  }
+}
+
+function showSetupBanner() {
+  if (document.getElementById('setup-banner')) {
+    document.getElementById('setup-banner').remove();
+    return;
+  }
+  const banner = document.createElement('div');
+  banner.id = 'setup-banner';
+  banner.className = 'fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 backdrop-blur-sm p-4';
+  banner.innerHTML = `
+    <div class="rounded-2xl border border-slate-700 bg-slate-900 p-6 max-w-lg w-full shadow-2xl">
+      <div class="flex items-center justify-between mb-4">
+        <h3 class="font-bold text-white text-base">Connect Google Calendar</h3>
+        <button onclick="document.getElementById('setup-banner').remove()" class="text-slate-500 hover:text-white text-xl leading-none">×</button>
+      </div>
+
+      <div class="rounded-xl bg-amber-500/10 border border-amber-500/30 p-3 mb-4 text-xs text-amber-300">
+        <p class="font-semibold mb-1">⚠️ One-time setup required</p>
+        <p>Your OAuth client configuration requires this exact Authorized Redirect URI in Google Cloud Console:</p>
+      </div>
+
+      <div class="rounded-lg bg-slate-800 border border-slate-700 p-3 mb-4 flex items-center gap-2">
+        <code class="text-violet-300 text-xs break-all flex-1">${escapeHtml(redirectUri)}</code>
+        <button onclick="navigator.clipboard.writeText('${escapeHtml(redirectUri)}'); showToast('Copied!')" class="shrink-0 text-slate-400 hover:text-white p-1 rounded hover:bg-slate-700 transition-colors">
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2-2v8a2 2 0 002 2z"/></svg>
+        </button>
+      </div>
+
+      <ol class="text-xs text-slate-400 space-y-1 mb-5 list-decimal list-inside">
+        <li>Go to <a href="https://console.cloud.google.com/apis/credentials" target="_blank" class="text-violet-400 underline">Google Cloud Console → Credentials</a></li>
+        <li>Click your OAuth 2.0 Client ID → Edit</li>
+        <li>Under "Authorized redirect URIs" → Add the URI above</li>
+        <li>Click Save, then come back here</li>
+      </ol>
+
+      <a href="/auth/google" class="flex items-center justify-center gap-2 w-full rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 px-4 py-2.5 text-sm font-semibold transition-all shadow-lg shadow-violet-900/30">
+        <svg class="w-4 h-4" viewBox="0 0 24 24"><path d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z" fill="#4285F4"/><path d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z" fill="#34A853"/><path d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z" fill="#FBBC05"/><path d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z" fill="#EA4335"/></svg>
+        I've added the URI — Connect Now
+      </a>
+    </div>`;
+  document.body.appendChild(banner);
+}
+
+async function logout() {
+  await fetch('/auth/logout', { method: 'POST' });
+  authStatus = false;
+  renderAuthArea();
+  showToast('Google Calendar disconnected.');
+}
+
+function useExample(i) {
+  document.getElementById('user-input').value = EXAMPLES[i];
+  document.getElementById('user-input').focus();
+}
+
+function handleKey(e) {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); sendMessage(); }
+}
+
+function showToast(msg) {
+  const toast = document.getElementById('toast');
+  toast.querySelector('div').textContent = msg;
+  toast.classList.remove('hidden');
+  setTimeout(() => toast.classList.add('hidden'), 3500);
+}
+
+function appendMessage(role, content, events) {
+  const welcome = document.getElementById('welcome-card');
+  if (welcome) welcome.style.display = 'none';
+  const container = document.getElementById('messages');
+  const wrapper = document.createElement('div');
+  wrapper.className = 'message-bubble flex ' + (role === 'user' ? 'justify-end' : 'justify-start');
+  if (role === 'user') {
+    wrapper.innerHTML = `<div class="max-w-[80%] rounded-2xl rounded-tr-md bg-gradient-to-br from-violet-600 to-indigo-700 px-4 py-3 text-sm text-white shadow-lg shadow-violet-900/30">${escapeHtml(content)}</div>`;
+  } else {
+    const eventsHtml = events && events.length ? renderEvents(events) : '';
+    wrapper.innerHTML = `<div class="max-w-[85%] flex flex-col gap-3">
+      <div class="rounded-2xl rounded-tl-md bg-slate-800/70 border border-slate-700/50 px-4 py-3 text-sm text-slate-200 leading-relaxed">${markdownToHtml(content)}</div>
+      ${eventsHtml}
+    </div>`;
+  }
+  container.appendChild(wrapper);
+  container.scrollTop = container.scrollHeight;
+}
+
+function renderEvents(events) {
+  const cards = events.map(ev => {
+    if (!ev.success) return `<div class="event-card rounded-xl px-3 py-2 text-xs text-red-400">❌ Failed: ${escapeHtml(ev.error || 'Unknown error')}</div>`;
+    const link = ev.link ? `<a href="${ev.link}" target="_blank" class="text-violet-400 hover:underline ml-2 text-[10px]">Open ↗</a>` : '';
+    return `<div class="event-card rounded-xl px-3 py-2.5 text-xs">
+      <div class="flex items-start justify-between gap-2">
+        <div><span class="text-emerald-400 font-semibold">✓ Scheduled</span> <span class="text-slate-200 font-medium">${escapeHtml(ev.summary)}</span></div>${link}
+      </div>
+      <div class="text-slate-400 mt-1">📅 ${escapeHtml(ev.start)} → ${escapeHtml(ev.end)}</div>
+    </div>`;
+  }).join('');
+  return `<div class="flex flex-col gap-2">${cards}</div>`;
+}
+
+function showTyping() {
+  const container = document.getElementById('messages');
+  const el = document.createElement('div');
+  el.id = 'typing-indicator';
+  el.className = 'flex justify-start';
+  el.innerHTML = `<div class="rounded-2xl rounded-tl-md bg-slate-800/70 border border-slate-700/50 px-4 py-3 flex items-center gap-1.5">
+    <span class="typing-dot w-1.5 h-1.5 rounded-full bg-violet-400 inline-block"></span>
+    <span class="typing-dot w-1.5 h-1.5 rounded-full bg-violet-400 inline-block"></span>
+    <span class="typing-dot w-1.5 h-1.5 rounded-full bg-violet-400 inline-block"></span>
+    <span class="text-xs text-slate-500 ml-1">Analyzing & scheduling...</span>
+  </div>`;
+  container.appendChild(el);
+  container.scrollTop = container.scrollHeight;
+}
+
+function removeTyping() { const el = document.getElementById('typing-indicator'); if (el) el.remove(); }
+
+function escapeHtml(str) {
+  return String(str || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+}
+
+function markdownToHtml(text) {
+  return text
+    .replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
+    .replace(/\*\*(.+?)\*\*/g, '<strong class="text-white">$1</strong>')
+    .replace(/\*(.+?)\*/g, '<em>$1</em>')
+    .replace(/^### (.+)$/gm, '<h3 class="text-violet-300 font-bold mt-3 mb-1">$1</h3>')
+    .replace(/^## (.+)$/gm, '<h2 class="text-violet-200 font-bold mt-3 mb-1 text-base">$1</h2>')
+    .replace(/^# (.+)$/gm, '<h1 class="text-violet-100 font-bold mt-3 mb-1 text-lg">$1</h1>')
+    .replace(/^- (.+)$/gm, '<li class="ml-4 list-disc text-slate-300">$1</li>')
+    .replace(/^\d+\. (.+)$/gm, '<li class="ml-4 list-decimal text-slate-300">$1</li>')
+    .replace(/`(.+?)`/g, '<code class="bg-slate-700 rounded px-1 text-violet-300 text-xs">$1</code>')
+    .replace(/\\n\\n/g, '<br><br>')
+    .replace(/\\n/g, '<br>');
+}
+
+async function sendMessage() {
+  if (isLoading) return;
+  const input = document.getElementById('user-input');
+  const msg = input.value.trim();
+  if (!msg) return;
+  isLoading = true;
+  document.getElementById('send-btn').disabled = true;
+  input.value = '';
+  appendMessage('user', msg);
+  showTyping();
+  try {
+    const res = await fetch('/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ message: msg }),
+    });
+    removeTyping();
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: 'Request failed' }));
+      const detail = err.detail || 'Something went wrong.';
+      if (detail === 'NOT_AUTHENTICATED') {
+        appendMessage('assistant', '**Google Calendar not connected.** Click **Connect Google Calendar** in the top-right to authorize access, then try again.', []);
+      } else if (res.status === 429 || detail.toLowerCase().includes('quota')) {
+        appendMessage('assistant', '⚠️ **Gemini API quota exhausted.**\n\nYour API key has hit its free-tier limit. To fix this:\n1. Go to [aistudio.google.com](https://aistudio.google.com) and make sure you\'re using an **AI Studio API key** (not a Google Cloud Console key)\n2. Check your quota at [ai.dev/rate-limit](https://ai.dev/rate-limit)\n3. If exhausted, wait a minute and try again', []);
+      } else {
+        appendMessage('assistant', '⚠️ ' + detail, []);
+      }
+    } else {
+      const data = await res.json();
+      if (!authStatus && data.events && data.events.some(e => e.success)) { authStatus = true; renderAuthArea(); }
+      appendMessage('assistant', data.reply || '(no response)', data.events || []);
+    }
+  } catch (e) {
+    removeTyping();
+    appendMessage('assistant', '⚠️ Network error: ' + e.message, []);
+  } finally {
+    isLoading = false;
+    document.getElementById('send-btn').disabled = false;
+  }
+}
+
+const params = new URLSearchParams(location.search);
+if (params.get('auth') === 'success') { showToast('✅ Google Calendar connected!'); history.replaceState({}, '', '/'); }
+checkAuth();
+</script>
+</body>
+</html>
+"""
+
+# ── Entry point ────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False)
